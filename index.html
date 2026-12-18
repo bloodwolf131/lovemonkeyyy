@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0d0620">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Обезьянка и сердце из бананов</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #0d0620;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  /* ==================== НАСТРОЙКИ ==================== */
+  const NUM_TARGETS   = 48;      // сколько бананов в сердце
+  const LAPS          = 2;       // сколько кругов делает обезьянка
+  const LAP_DURATION  = 5.5;     // секунд на один круг
+  const RUN_TIME      = LAPS * LAP_DURATION;
+  const THROW_START   = 0.6;     // первая задержка
+  const THROW_INTERVAL = (RUN_TIME - 0.8) / NUM_TARGETS;
+  const FLIGHT_TIME   = 0.72;    // полёт банана
+  const ORBIT_R       = 21;      // радиус орбиты обезьянки (в единицах сердца)
+
+  /* ==================== СОСТОЯНИЕ ==================== */
+  let W = 0, H = 0, DPR = 1, cx = 0, cy = 0, scale = 1;
+  let targets = [];
+  let bananas = [];
+  let stars = [];
+  let sparkles = [];
+  let thrown = 0;
+  let elapsed = 0;
+  let completeTime = -1;
+  let monkeyAngle = -Math.PI / 2;
+  let lastThrowAt = -99;
+  let bgGrad = null;
+  let glowGrad = null;
+
+  /* ==================== ГЕОМЕТРИЯ СЕРДЦА ==================== */
+  function heartPoint(t) {
+    const s = Math.sin(t), c = Math.cos(t);
+    const x = 16 * s * s * s;
+    const y = 13 * c - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+    return { x: x, y: -y - 2.5 };
+  }
+
+  function buildTargets() {
+    const STEPS = 4000;
+    const pts = [];
+    let total = 0, prev = null;
+
+    for (let i = 0; i <= STEPS; i++) {
+      const t = (i / STEPS) * Math.PI * 2;
+      const p = heartPoint(t);
+      if (prev) total += Math.hypot(p.x - prev.x, p.y - prev.y);
+      pts.push({ x: p.x, y: p.y, len: total });
+      prev = p;
+    }
+
+    const raw = [];
+    for (let k = 0; k < NUM_TARGETS; k++) {
+      const want = (k / NUM_TARGETS) * total;
+      let lo = 0, hi = pts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid].len < want) lo = mid + 1; else hi = mid;
+      }
+      raw.push(pts[lo]);
+    }
+
+    for (const p of raw) {
+      const a = Math.atan2(p.y, p.x);
+      let k = a + Math.PI / 2;
+      k = ((k % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      p.key = k;
+    }
+    raw.sort((a, b) => a.key - b.key);
+
+    targets = raw.map((p, i) => ({
+      x: cx + p.x * scale,
+      y: cy + p.y * scale,
+      key: p.key,
+      idx: i,
+      rot: 0
+    }));
+
+    for (let i = 0; i < targets.length; i++) {
+      const a = targets[(i - 1 + targets.length) % targets.length];
+      const b = targets[(i + 1) % targets.length];
+      targets[i].rot = Math.atan2(b.y - a.y, b.x - a.x);
+    }
+  }
+
+  /* ==================== ЗВЁЗДЫ ==================== */
+  function buildStars() {
+    stars = [];
+    for (let i = 0; i < 90; i++) {
+      stars.push({
+        x: Math.random(),
+        y: Math.random(),
+        r: 0.4 + Math.random() * 1.4,
+        sp: 0.6 + Math.random() * 2.2,
+        ph: Math.random() * Math.PI * 2
+      });
+    }
+  }
+
+  function drawStars() {
+    for (const s of stars) {
+      const tw = 0.5 + 0.5 * Math.sin(elapsed * s.sp + s.ph);
+      ctx.globalAlpha = 0.10 + tw * 0.55;
+      ctx.fillStyle = '#cbb6ff';
+      ctx.beginPath();
+      ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ==================== БАНАН ==================== */
+  function drawBananaShape(x, y, rot, len) {
+    const w = len * 0.85;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+
+    ctx.fillStyle = '#ffd93b';
+    ctx.beginPath();
+    ctx.moveTo(-len, 0);
+    ctx.quadraticCurveTo(0, -w * 1.7, len, 0);
+    ctx.quadraticCurveTo(0, -w * 0.75, -len, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = Math.max(0.6, len * 0.09);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.55, -w * 0.45);
+    ctx.quadraticCurveTo(0, -w * 1.15, len * 0.55, -w * 0.45);
+    ctx.stroke();
+
+    ctx.fillStyle = '#5c3d1a';
+    ctx.beginPath();
+    ctx.arc(-len, 0, Math.max(1, len * 0.17), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(len, 0, Math.max(1, len * 0.17), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawOneBanana(b) {
+    const target = targets[b.idx];
+    if (!target) return;
+
+    let x, y, rot, sc = 1;
+
+    if (b.landed) {
+      x = target.x;
+      y = target.y;
+      rot = target.rot;
+      const dt = elapsed - b.landT;
+      if (dt < 0.35) {
+        const k = Math.max(0, 1 - dt / 0.35);
+        sc = 1 + 0.4 * k * k * k;
+      }
+      if (completeTime >= 0) {
+        sc *= 1 + 0.07 * Math.sin((elapsed - completeTime) * 4 + b.idx * 0.55);
+      }
+    } else {
+      const u = b.t / b.dur;
+      const iu = 1 - u;
+      x = iu * iu * b.sx + 2 * iu * u * b.cx + u * u * target.x;
+      y = iu * iu * b.sy + 2 * iu * u * b.cy + u * u * target.y;
+
+      const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      const endRot = target.rot + b.spinDir * Math.PI * 4;
+      rot = b.startRot + (endRot - b.startRot) * e;
+      sc = 1 + 0.12 * Math.sin(u * Math.PI);
+    }
+
+    drawBananaShape(x, y, rot, 1.05 * scale * sc);
+  }
+
+  /* ==================== ОБЕЗЬЯНКА ==================== */
+  function drawMonkeyShape(x, y, u, phase, dir, armUp, jump) {
+    ctx.save();
+    ctx.translate(x, y - jump * u);
+    ctx.scale(dir * u, u);
+
+    const brown = '#b0763a';
+    const dark  = '#8a5626';
+    const light = '#f6dcb9';
+    const ink   = '#2a1808';
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // хвост
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = 0.16;
+    ctx.beginPath();
+    ctx.moveTo(-0.7, 0.5);
+    ctx.bezierCurveTo(-1.8, 0.7, -2.0, -0.4, -1.35, -0.75);
+    ctx.stroke();
+
+    // ноги
+    const swing = Math.sin(phase) * 0.5;
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = 0.3;
+    ctx.beginPath();
+    ctx.moveTo(-0.36, 0.95);
+    ctx.lineTo(-0.36 - swing * 0.4, 1.55);
+    ctx.moveTo(0.36, 0.95);
+    ctx.lineTo(0.36 + swing * 0.4, 1.55);
+    ctx.stroke();
+
+    // тело
+    ctx.fillStyle = brown;
+    ctx.beginPath();
+    ctx.ellipse(0, 0.35, 0.72, 0.88, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = light;
+    ctx.beginPath();
+    ctx.ellipse(0, 0.48, 0.42, 0.58, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // левая рука
+    const swing2 = Math.sin(phase + Math.PI) * 0.45;
+    ctx.strokeStyle = brown;
+    ctx.lineWidth = 0.28;
+    ctx.beginPath();
+    ctx.moveTo(-0.58, 0.05);
+    ctx.lineTo(-0.92, 0.5 + swing2 * 0.35);
+    ctx.stroke();
+
+    // правая рука (бросающая)
+    ctx.beginPath();
+    ctx.moveTo(0.58, 0.05);
+    if (armUp > 0.02) {
+      ctx.lineTo(0.85 + armUp * 0.15, 0.5 - armUp * 1.15);
+    } else {
+      ctx.lineTo(0.92, 0.5 - swing2 * 0.35);
+    }
+    ctx.stroke();
+
+    // уши
+    ctx.fillStyle = brown;
+    ctx.beginPath(); ctx.arc(-0.9, -0.8, 0.34, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc( 0.9, -0.8, 0.34, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = light;
+    ctx.beginPath(); ctx.arc(-0.9, -0.8, 0.17, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc( 0.9, -0.8, 0.17, 0, Math.PI * 2); ctx.fill();
+
+    // голова
+    ctx.fillStyle = brown;
+    ctx.beginPath(); ctx.arc(0, -0.78, 0.86, 0, Math.PI * 2); ctx.fill();
+
+    // мордочка
+    ctx.fillStyle = light;
+    ctx.beginPath(); ctx.ellipse(0, -0.62, 0.58, 0.52, 0, 0, Math.PI * 2); ctx.fill();
+
+    // глаза
+    ctx.fillStyle = ink;
+    ctx.beginPath(); ctx.arc(-0.24, -0.8, 0.095, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc( 0.24, -0.8, 0.095, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(-0.21, -0.84, 0.033, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc( 0.27, -0.84, 0.033, 0, Math.PI * 2); ctx.fill();
+
+    // нос
+    ctx.fillStyle = dark;
+    ctx.beginPath(); ctx.arc(0, -0.56, 0.06, 0, Math.PI * 2); ctx.fill();
+
+    // улыбка
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = 0.075;
+    ctx.beginPath();
+    ctx.arc(0, -0.62, 0.3, Math.PI * 0.22, Math.PI * 0.78);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawMonkey() {
+    const R = ORBIT_R * scale;
+    const mx = cx + Math.cos(monkeyAngle) * R;
+    const my = cy + Math.sin(monkeyAngle) * R;
+
+    const dir = Math.sin(monkeyAngle) < 0 ? 1 : -1;
+
+    let phase, armUp, jump = 0;
+
+    if (elapsed > RUN_TIME) {
+      phase = 0;
+      const s = elapsed - RUN_TIME;
+      armUp = 0.5 + 0.5 * Math.sin(s * 8);
+      jump = Math.abs(Math.sin(s * 5)) * 0.7;
+    } else {
+      phase = elapsed * 7;
+      armUp = Math.max(0, 1 - (elapsed - lastThrowAt) / 0.18);
+    }
+
+    drawMonkeyShape(mx, my, scale, phase, dir, armUp, jump);
+  }
+
+  /* ==================== БРОСОК ==================== */
+  function throwBanana(i) {
+    const target = targets[i];
+    if (!target) return;
+
+    const R = ORBIT_R * scale;
+    const mx = cx + Math.cos(monkeyAngle) * R;
+    const my = cy + Math.sin(monkeyAngle) * R;
+
+    const dx = target.x - mx;
+    const dy = target.y - my;
+    const d = Math.hypot(dx, dy) || 1;
+
+    const tx = -Math.sin(monkeyAngle);
+    const ty =  Math.cos(monkeyAngle);
+
+    const cxp = (mx + target.x) / 2 + tx * d * 0.38;
+    const cyp = (my + target.y) / 2 + ty * d * 0.38;
+
+    bananas.push({
+      idx: i,
+      sx: mx, sy: my,
+      cx: cxp, cy: cyp,
+      t: 0,
+      dur: FLIGHT_TIME,
+      landed: false,
+      landT: 0,
+      startRot: Math.random() * Math.PI * 2,
+      spinDir: Math.random() < 0.5 ? -1 : 1
+    });
+
+    lastThrowAt = elapsed;
+  }
+
+  /* ==================== ЗАВЕРШЕНИЕ ==================== */
+  function buildSparkles() {
+    sparkles = [];
+    for (let i = 0; i < 30; i++) {
+      const t = Math.random() * Math.PI * 2;
+      const p = heartPoint(t);
+      sparkles.push({
+        bx: cx + p.x * scale,
+        by: cy + p.y * scale,
+        ph: Math.random() * Math.PI * 2,
+        sp: 1.4 + Math.random() * 2.4,
+        size: (0.22 + Math.random() * 0.38) * scale
+      });
+    }
+  }
+
+  function drawSparkles() {
+    const since = elapsed - completeTime;
+    const push = Math.min(since * 5, 7) * scale * 0.6;
+
+    for (const s of sparkles) {
+      const tw = 0.5 + 0.5 * Math.sin(since * s.sp + s.ph);
+      const ox = s.bx - cx;
+      const oy = s.by - cy;
+      const d = Math.hypot(ox, oy) || 1;
+
+      ctx.globalAlpha = tw * 0.85;
+      ctx.fillStyle = '#ffe98a';
+      ctx.beginPath();
+      ctx.arc(
+        s.bx + (ox / d) * push,
+        s.by + (oy / d) * push,
+        s.size * (0.45 + tw * 0.7),
+        0, Math.PI * 2
+      );
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFilledHeart() {
+    const since = elapsed - completeTime;
+    const pulse = 0.5 + 0.5 * Math.sin(since * 3.2);
+
+    ctx.save();
+    ctx.globalAlpha = 0.10 + pulse * 0.13;
+
+    ctx.beginPath();
+    for (let i = 0; i <= 240; i++) {
+      const t = (i / 240) * Math.PI * 2;
+      const p = heartPoint(t);
+      const x = cx + p.x * scale;
+      const y = cy + p.y * scale;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+
+    const grad = ctx.createRadialGradient(cx, cy - 2 * scale, 0, cx, cy, 20 * scale);
+    grad.addColorStop(0, '#ff8ab3');
+    grad.addColorStop(0.6, '#ff3d77');
+    grad.addColorStop(1, '#c4124e');
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /* ==================== ОБНОВЛЕНИЕ ==================== */
+  function update(dt) {
+    if (elapsed <= RUN_TIME) {
+      monkeyAngle = -Math.PI / 2 + (elapsed / LAP_DURATION) * Math.PI * 2;
+    }
+
+    while (thrown < NUM_TARGETS && elapsed >= THROW_START + thrown * THROW_INTERVAL) {
+      throwBanana(thrown);
+      thrown++;
+    }
+
+    let allLanded = true;
+    for (const b of bananas) {
+      if (!b.landed) {
+        b.t += dt;
+        if (b.t >= b.dur) {
+          b.t = b.dur;
+          b.landed = true;
+          b.landT = elapsed;
+        } else {
+          allLanded = false;
+        }
+      }
+    }
+
+    if (completeTime < 0 && thrown >= NUM_TARGETS && allLanded && bananas.length === NUM_TARGETS) {
+      completeTime = elapsed;
+      buildSparkles();
+    }
+  }
+
+  /* ==================== ОТРИСОВКА ==================== */
+  function render() {
+    if (!bgGrad) {
+      bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+      bgGrad.addColorStop(0, '#1d1140');
+      bgGrad.addColorStop(0.55, '#140a2c');
+      bgGrad.addColorStop(1, '#08040f');
+    }
+
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    drawStars();
+
+    // свечение за сердцем
+    const glowR = 26 * scale;
+    if (!glowGrad) {
+      glowGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, glowR);
+      glowGrad.addColorStop(0, 'rgba(255,80,140,0.16)');
+      glowGrad.addColorStop(1, 'rgba(255,80,140,0)');
+    }
+    ctx.fillStyle = glowGrad;
+    ctx.fillRect(cx - glowR, cy - glowR, glowR * 2, glowR * 2);
+
+    if (completeTime >= 0) drawFilledHeart();
+
+    for (const b of bananas) drawOneBanana(b);
+
+    drawMonkey();
+
+    if (completeTime >= 0) drawSparkles();
+
+    // мягкое появление в начале
+    if (elapsed < 0.8) {
+      ctx.fillStyle = 'rgba(8,4,15,' + (1 - elapsed / 0.8) + ')';
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  /* ==================== ЦИКЛ ==================== */
+  let lastT = 0;
+
+  function frame(now) {
+    if (!lastT) lastT = now;
+    let dt = (now - lastT) / 1000;
+    lastT = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt < 0) dt = 0;
+
+    elapsed += dt;
+    update(dt);
+    render();
+
+    requestAnimationFrame(frame);
+  }
+
+  /* ==================== РАЗМЕР ==================== */
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    cx = W / 2;
+    cy = H / 2;
+    scale = Math.min(W, H) / 47;
+
+    bgGrad = null;
+    glowGrad = null;
+
+    buildTargets();
+    if (stars.length === 0) buildStars();
+  }
+
+  let resizeTimer = null;
+  window.addEventListener('resize', function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(resize, 120);
+  });
+  window.addEventListener('orientationchange', function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(resize, 250);
+  });
+
+  /* ==================== СТАРТ ==================== */
+  resize();
+  buildStars();
+  requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
